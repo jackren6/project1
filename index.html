@@ -228,9 +228,9 @@
       <div class="stat"><div class="label">得分</div><div class="value" id="hudScore">0</div></div>
     </div>
     <div class="hud-actions">
-      <button class="icon-btn" id="muteBtn" aria-label="切换音效">
+      <button class="icon-btn" id="muteBtn" aria-label="切换声音（背景音乐与音效）">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path id="muteWaves" d="M15.5 8.5a5 5 0 0 1 0 7M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>
-        <span class="txt" id="muteTxt">音效开</span>
+        <span class="txt" id="muteTxt">声音开</span>
       </button>
       <button class="icon-btn" id="pauseBtn" aria-label="暂停游戏">
         <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/></svg>
@@ -241,7 +241,7 @@
 
   <div id="power"><span id="powerTxt">磁铁</span><span class="bar"><i id="powerBar"></i></span></div>
   <div id="toast"></div>
-  <div class="keys-hint" id="keysHint">← → 换道&emsp;↑ / 空格 跳跃&emsp;↓ 滑行&emsp;P 暂停</div>
+  <div class="keys-hint" id="keysHint">← → 换道&emsp;↑ / 空格 跳跃&emsp;↓ 滑行&emsp;P 暂停&emsp;M 静音</div>
 
   <div class="touch" id="touch">
     <div class="cluster">
@@ -375,6 +375,168 @@
     mile: function () { tone(784, 784, 0.12, "triangle", 0.1); tone(1047, 1047, 0.22, "triangle", 0.1, 0.11); }
   };
 
+  /* ---------------- background music (synthesized loop, no files) ----------------
+     A four-bar jungle chase loop: tribal drums, shaker, driving bass,
+     a pentatonic marimba melody with echo, and a soft pad underneath.
+     Calm on the menu, full tilt while running, and the tempo climbs
+     with the runner's speed. Starts on the first tap / key press,
+     as browsers block audio before a user gesture. */
+  var musicStarted = false, musicBus = null, musicDelay = null, noiseBuf = null;
+  var musicStep = 0, musicNextTime = 0, musicBpm = 100, musicIntensity = 0.28;
+  var musicGainTarget = -1;
+  var MUSIC_ROOTS = [45, 41, 48, 43]; // A2 F2 C3 G2
+  var MUSIC_PADS = [[57, 60, 64], [53, 57, 60], [55, 60, 64], [55, 59, 62]];
+  var MUSIC_MELODY = [
+    69, 0, 0, 72, 0, 74, 0, 76, 0, 0, 74, 72, 0, 69, 0, 0,
+    69, 0, 0, 72, 0, 77, 0, 76, 0, 0, 74, 72, 0, 74, 0, 0,
+    76, 0, 0, 79, 0, 76, 0, 74, 0, 0, 72, 74, 0, 76, 0, 0,
+    74, 0, 0, 79, 0, 81, 0, 79, 0, 76, 0, 74, 72, 0, 0, 0
+  ];
+  var MUSIC_BASS = [0, -1, -1, 0, -1, -1, 7, -1, 0, -1, -1, 0, -1, -1, 7, -1];
+
+  function midiHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+  function musicStart() {
+    var ac = audio(); if (!ac) return;
+    if (musicStarted) return;
+    musicStarted = true;
+    var comp = ac.createDynamicsCompressor();
+    comp.threshold.value = -18; comp.ratio.value = 6;
+    comp.connect(ac.destination);
+    musicBus = ac.createGain(); musicBus.gain.value = 0;
+    musicBus.connect(comp);
+    // dotted-eighth echo for the melody
+    musicDelay = ac.createDelay(1); musicDelay.delayTime.value = 0.3;
+    var fb = ac.createGain(); fb.gain.value = 0.32;
+    var damp = ac.createBiquadFilter(); damp.type = "lowpass"; damp.frequency.value = 2400;
+    var wet = ac.createGain(); wet.gain.value = 0.35;
+    musicDelay.connect(damp); damp.connect(fb); fb.connect(musicDelay);
+    damp.connect(wet); wet.connect(musicBus);
+    // shared noise buffer for drums
+    noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    var d = noiseBuf.getChannelData(0);
+    for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    musicNextTime = ac.currentTime + 0.06;
+    applyMusicGain();
+    setInterval(musicScheduler, 25);
+    musicScheduler();
+  }
+
+  function applyMusicGain() {
+    if (!musicBus || !AC) return;
+    var target = (muted || document.hidden) ? 0
+      : state === "paused" ? 0.3
+      : state === "dying" ? 0.45 : 0.9;
+    if (target === musicGainTarget) return;
+    musicGainTarget = target;
+    musicBus.gain.setTargetAtTime(target, AC.currentTime, 0.15);
+  }
+
+  function envGain(t, vol, dur) {
+    var g = AC.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    g.connect(musicBus);
+    return g;
+  }
+  function drumTone(t, f0, f1, vol, dur) {
+    var o = AC.createOscillator(), g = envGain(t, vol, dur);
+    o.type = "sine";
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(f1, t + dur * 0.8);
+    o.connect(g); o.start(t); o.stop(t + dur + 0.02);
+  }
+  function drumNoise(t, vol, dur, filterType, freq) {
+    var src = AC.createBufferSource(); src.buffer = noiseBuf;
+    src.loop = true;
+    var f = AC.createBiquadFilter(); f.type = filterType; f.frequency.value = freq;
+    var g = envGain(t, vol, dur);
+    src.connect(f); f.connect(g);
+    src.start(t, Math.random()); src.stop(t + dur + 0.02);
+  }
+  function pluck(t, midi, vol) {
+    var f = midiHz(midi);
+    var g = envGain(t, vol, 0.42);
+    var send = AC.createGain(); send.gain.value = 0.8;
+    g.connect(send); send.connect(musicDelay);
+    var o = AC.createOscillator(); o.type = "triangle"; o.frequency.value = f;
+    o.connect(g); o.start(t); o.stop(t + 0.45);
+    var h = AC.createOscillator(), hg = AC.createGain();
+    h.type = "sine"; h.frequency.value = f * 2; hg.gain.value = 0.3;
+    h.connect(hg); hg.connect(g); h.start(t); h.stop(t + 0.45);
+  }
+  function bassNote(t, midi, vol, dur) {
+    var o = AC.createOscillator(); o.type = "triangle"; o.frequency.value = midiHz(midi);
+    var f = AC.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 520;
+    var g = envGain(t, vol, dur);
+    o.connect(f); f.connect(g); o.start(t); o.stop(t + dur + 0.02);
+  }
+  function padChord(t, notes, dur) {
+    for (var i = 0; i < notes.length; i++) {
+      for (var k = 0; k < 2; k++) {
+        var o = AC.createOscillator(); o.type = "triangle";
+        o.frequency.value = midiHz(notes[i]);
+        o.detune.value = k ? 6 : -6;
+        var g = AC.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.016, t + dur * 0.3);
+        g.gain.setValueAtTime(0.016, t + dur * 0.75);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+        o.connect(g); g.connect(musicBus);
+        o.start(t); o.stop(t + dur + 0.02);
+      }
+    }
+  }
+
+  function scheduleStep(step, t, stepDur) {
+    var bar = Math.floor(step / 16) % 4, s = step % 16;
+    var inten = musicIntensity;
+    if (s === 0) padChord(t, MUSIC_PADS[bar], stepDur * 16);
+    // melody
+    var note = MUSIC_MELODY[step % 64];
+    if (note) pluck(t, note, 0.055 + inten * 0.035);
+    // bass (sparse on the menu, driving in the run)
+    var b = MUSIC_BASS[s];
+    if (b >= 0 && (inten > 0.55 || s === 0 || s === 8)) {
+      var off = (bar === 3 && s === 14) ? 11 : b;
+      bassNote(t, MUSIC_ROOTS[bar] + off, 0.1 + inten * 0.07, stepDur * 2.6);
+    }
+    // tribal drums
+    if (s === 0 || s === 8) drumTone(t, 150, 48, 0.16 + inten * 0.3, 0.24);
+    if (inten > 0.55 && (s === 7 || s === 14)) drumTone(t, 140, 50, 0.26, 0.2);
+    if (s === 6 || s === 14) drumTone(t, 118, 82, 0.05 + inten * 0.15, 0.2);
+    if (s === 3 || s === 11) drumTone(t, 172, 122, 0.04 + inten * 0.11, 0.17);
+    if (s === 15 && inten > 0.4) drumTone(t, 232, 168, 0.1 * inten, 0.13);
+    if (s === 4 || s === 12) drumNoise(t, 0.02 + inten * 0.09, 0.07, "bandpass", 1900);
+    // shaker: eighths always, ghost sixteenths at full tilt
+    if (s % 2 === 0) drumNoise(t, (s % 4 === 2 ? 0.05 : 0.028) * (0.45 + inten * 0.75), 0.06, "highpass", 6500);
+    else if (inten > 0.6) drumNoise(t, 0.016, 0.04, "highpass", 7500);
+  }
+
+  function musicScheduler() {
+    if (!AC) return;
+    applyMusicGain();
+    // tempo + intensity follow the game
+    var targetBpm, targetInten;
+    if (state === "playing") {
+      targetBpm = 126 + Math.min(26, Math.max(0, speed - 21.5) * 0.9);
+      targetInten = 1;
+    } else if (state === "paused") { targetBpm = 104; targetInten = 0.3; }
+    else if (state === "dying") { targetBpm = 92; targetInten = 0; }
+    else { targetBpm = 100; targetInten = 0.28; }
+    if (musicDelay) musicDelay.delayTime.setTargetAtTime(60 / musicBpm * 0.75, AC.currentTime, 0.1);
+    if (musicNextTime < AC.currentTime - 0.1) musicNextTime = AC.currentTime + 0.05;
+    while (musicNextTime < AC.currentTime + 0.14) {
+      musicBpm += (targetBpm - musicBpm) * 0.05;
+      musicIntensity += (targetInten - musicIntensity) * 0.06;
+      var stepDur = 60 / musicBpm / 4;
+      scheduleStep(musicStep, musicNextTime, stepDur);
+      musicNextTime += stepDur;
+      musicStep = (musicStep + 1) % 64;
+    }
+  }
+
   /* ---------------- game state ---------------- */
   var MAX_Z = 96;
   var state = "ready"; // ready | playing | paused | dying | over
@@ -493,7 +655,9 @@
     }
   }
 
+  document.addEventListener("pointerdown", musicStart);
   document.addEventListener("keydown", function (e) {
+    musicStart();
     var k = e.key;
     if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " "].indexOf(k) >= 0) e.preventDefault();
     if (e.repeat) return;
@@ -514,6 +678,7 @@
       if (state === "playing") pauseGame();
       else if (state === "paused") resumeGame();
     }
+    else if (k === "m" || k === "M") toggleMute();
   });
 
   var touchStart = null;
@@ -540,7 +705,7 @@
   var $ = function (id) { return document.getElementById(id); };
   function show(id, on) { $(id).hidden = !on; }
   function startGame() {
-    audio(); sfx.click();
+    audio(); musicStart(); sfx.click();
     reset(); seedDecor();
     state = "playing";
     show("startOverlay", false); show("overOverlay", false); show("pauseOverlay", false);
@@ -554,7 +719,7 @@
   }
   function resumeGame() {
     if (state !== "paused") return;
-    audio(); sfx.click();
+    audio(); musicStart(); sfx.click();
     state = "playing"; show("pauseOverlay", false);
     $("touch").classList.add("playing");
   }
@@ -582,14 +747,17 @@
     if (state === "playing") pauseGame();
     else if (state === "paused") resumeGame();
   });
-  $("muteBtn").addEventListener("click", function () {
+  function toggleMute() {
     muted = !muted;
-    $("muteTxt").textContent = muted ? "音效关" : "音效开";
+    $("muteTxt").textContent = muted ? "声音关" : "声音开";
     $("muteWaves").style.opacity = muted ? "0.25" : "1";
-    if (!muted) sfx.click();
-  });
+    applyMusicGain();
+    if (!muted) { musicStart(); sfx.click(); }
+  }
+  $("muteBtn").addEventListener("click", toggleMute);
   document.addEventListener("visibilitychange", function () {
     if (document.hidden && state === "playing") pauseGame();
+    applyMusicGain();
   });
 
   var toastTimer = null;

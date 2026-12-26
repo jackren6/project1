@@ -6,3 +6,4 @@ A single-page Temple Run-style endless runner game. Open `index.html` in a brows
 - Collect coins; magnet and shield power-ups
 - Speed increases the farther you run
 - Controls: arrow keys / WASD / space, P to pause; swipe or on-screen buttons on mobile
+- Looping jungle-chase BGM synthesized with WebAudio (no audio files); M or the sound button mutes music and effects
